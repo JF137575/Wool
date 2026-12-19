@@ -1,0 +1,108 @@
+/* Authentic Obsidian-inspired design tokens (Dark & Light) */
+:root {
+  --font-interface: 'Inter', -apple-system, BlinkMacSystemFont, 'Segoe UI', 'PingFang SC', 'HarmonyOS Sans SC',
+    'Microsoft YaHei UI', 'Microsoft YaHei', sans-serif;
+  --font-text: 'Inter', -apple-system, BlinkMacSystemFont, 'Segoe UI', 'PingFang SC', 'Microsoft YaHei UI',
+    'Microsoft YaHei', sans-serif;
+  --font-mono: 'JetBrains Mono', 'Cascadia Code', 'Fira Code', Consolas, 'Courier New', monospace;
+
+  --titlebar-height: 38px;
+  --radius-xs: 4px;
+  --radius-s: 6px;
+  --radius-m: 10px;
+  --radius-l: 14px;
+  --radius-pill: 999px;
+
+  --accent-h: 248;
+  --accent-s: 84%;
+  --accent-l: 69%;
+  --color-accent: #7f6df2;
+  --color-accent-hover: #9080ff;
+  --color-accent-soft: rgba(127, 109, 242, 0.16);
+  --color-accent-border: rgba(127, 109, 242, 0.48);
+
+  --color-danger: #fb464c;
+  --color-danger-soft: rgba(251, 70, 76, 0.14);
+  --color-success: #3ecf8e;
+  --color-axis-x: #e06c75;
+  --color-axis-y: #56b881;
+}
+
+[data-theme='dark'] {
+  color-scheme: dark;
+  --bg-primary: #1e1e1e;
+  --bg-primary-alt: #242424;
+  --bg-secondary: #181818;
+  --bg-secondary-alt: #141414;
+  --bg-elevated: rgba(34, 34, 38, 0.9);
+  --bg-elevated-solid: #26262a;
+  --bg-hover: rgba(255, 255, 255, 0.065);
+  --bg-active: rgba(255, 255, 255, 0.105);
+  --bg-input: #17171a;
+  --bg-code: rgba(255, 255, 255, 0.055);
+  --bg-graph: #19191b;
+  --graph-grid-dot: rgba(255, 255, 255, 0.045);
+
+  --border-subtle: rgba(255, 255, 255, 0.075);
+  --border-default: rgba(255, 255, 255, 0.115);
+  --border-strong: rgba(255, 255, 255, 0.18);
+
+  --text-normal: #dadada;
+  --text-bright: #f2f2f5;
+  --text-muted: #9a9aa6;
+  --text-faint: #676773;
+  --text-on-accent: #ffffff;
+
+  --shadow-popover: 0 14px 40px rgba(0, 0, 0, 0.52), 0 0 0 1px rgba(255, 255, 255, 0.08);
+  --shadow-card: 0 22px 60px rgba(0, 0, 0, 0.55), 0 0 0 1px rgba(255, 255, 255, 0.07);
+  --shadow-pill: 0 4px 16px rgba(0, 0, 0, 0.35), 0 0 0 1px rgba(255, 255, 255, 0.08);
+
+  --edge-default: rgba(255, 255, 255, 0.16);
+  --edge-muted: rgba(255, 255, 255, 0.06);
+  --node-rect-fill: #26262b;
+  --node-rect-stroke: rgba(255, 255, 255, 0.16);
+  --scrollbar-thumb: rgba(255, 255, 255, 0.12);
+  --scrollbar-thumb-hover: rgba(255, 255, 255, 0.22);
+}
+
+[data-theme='light'] {
+  color-scheme: light;
+  --color-accent: #705dcf;
+  --color-accent-hover: #5e4ac4;
+  --color-accent-soft: rgba(112, 93, 207, 0.12);
+  --color-accent-border: rgba(112, 93, 207, 0.45);
+
+  --bg-primary: #ffffff;
+  --bg-primary-alt: #f6f6f8;
+  --bg-secondary: #f2f2f4;
+  --bg-secondary-alt: #eaeaee;
+  --bg-elevated: rgba(255, 255, 255, 0.92);
+  --bg-elevated-solid: #ffffff;
+  --bg-hover: rgba(0, 0, 0, 0.045);
+  --bg-active: rgba(0, 0, 0, 0.075);
+  --bg-input: #f4f4f6;
+  --bg-code: rgba(0, 0, 0, 0.045);
+  --bg-graph: #f5f5f7;
+  --graph-grid-dot: rgba(0, 0, 0, 0.065);
+
+  --border-subtle: rgba(0, 0, 0, 0.07);
+  --border-default: rgba(0, 0, 0, 0.11);
+  --border-strong: rgba(0, 0, 0, 0.18);
+
+  --text-normal: #222226;
+  --text-bright: #121216;
+  --text-muted: #5d5d69;
+  --text-faint: #8e8e9b;
+  --text-on-accent: #ffffff;
+
+  --shadow-popover: 0 14px 36px rgba(0, 0, 0, 0.14), 0 0 0 1px rgba(0, 0, 0, 0.07);
+  --shadow-card: 0 20px 52px rgba(0, 0, 0, 0.1), 0 0 0 1px rgba(0, 0, 0, 0.06);
+  --shadow-pill: 0 4px 14px rgba(0, 0, 0, 0.08), 0 0 0 1px rgba(0, 0, 0, 0.08);
+
+  --edge-default: rgba(0, 0, 0, 0.16);
+  --edge-muted: rgba(0, 0, 0, 0.055);
+  --node-rect-fill: #ffffff;
+  --node-rect-stroke: rgba(0, 0, 0, 0.14);
+  --scrollbar-thumb: rgba(0, 0, 0, 0.13);
+  --scrollbar-thumb-hover: rgba(0, 0, 0, 0.24);
+}

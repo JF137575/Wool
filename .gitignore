@@ -1,0 +1,9 @@
+node_modules/
+dist-main/
+dist-renderer/
+release/
+wool-data/
+onyx-data/
+*.log
+.DS_Store
+Thumbs.db

@@ -1,0 +1,38 @@
+{
+  "appId": "com.woolnotes.portable",
+  "productName": "Wool",
+  "copyright": "Wool Notes",
+  "directories": {
+    "output": "release",
+    "buildResources": "build"
+  },
+  "files": [
+    "dist-main/**/*",
+    "dist-renderer/**/*",
+    "package.json"
+  ],
+  "win": {
+    "icon": "build/icon.png",
+    "target": [
+      { "target": "dir", "arch": ["x64"] },
+      { "target": "portable", "arch": ["x64"] },
+      { "target": "nsis", "arch": ["x64"] }
+    ]
+  },
+  "portable": {
+    "artifactName": "${productName}-${version}-Portable.exe",
+    "requestExecutionLevel": "user"
+  },
+  "nsis": {
+    "artifactName": "${productName}-${version}-Setup.exe",
+    "oneClick": false,
+    "allowToChangeInstallationDirectory": true,
+    "allowElevation": false,
+    "perMachine": false,
+    "createDesktopShortcut": true,
+    "createStartMenuShortcut": true,
+    "shortcutName": "Wool"
+  },
+  "compression": "normal",
+  "asar": true
+}
