@@ -220,7 +220,7 @@ export class SettingsModal {
           ${icons.logo(48)}
           <div>
             <h3 style="margin:0;font-size:20px;color:var(--text-bright)">Wool</h3>
-            <span style="font-size:12px;color:var(--text-faint)">${t('settings.versionLabel')} v1.4.0</span>
+            <span style="font-size:12px;color:var(--text-faint)">${t('settings.versionLabel')} v1.4.1</span>
           </div>
         </div>
         <p class="settings-about-desc">${t('settings.aboutDesc')}</p>

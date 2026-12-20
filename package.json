@@ -1,7 +1,7 @@
 {
   "name": "wool-notes",
   "productName": "Wool",
-  "version": "1.4.0",
+  "version": "1.4.1",
   "description": "Wool — 将 Obsidian 关系谱图提纯的极简节点组笔记软件（比 Obsidian 更简单、更简洁）",
   "main": "dist-main/main/main.js",
   "author": "Wool Notes",

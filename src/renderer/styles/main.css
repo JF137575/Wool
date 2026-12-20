@@ -1692,6 +1692,16 @@ button {
   color: var(--text-normal);
 }
 
+.ctx-item.submenu-open {
+  background: var(--bg-hover);
+  color: var(--text-bright);
+}
+
+.context-submenu {
+  min-width: 192px;
+  z-index: 105;
+}
+
 /* Blender-style keybind capture modal */
 .keybind-popup {
   min-width: 196px;

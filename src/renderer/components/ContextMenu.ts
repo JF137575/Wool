@@ -32,10 +32,19 @@ export type ContextMenuEntry =
       type: 'colors';
       current: string | null;
       onSelect: (color: string) => void;
+    }
+  | {
+      type: 'submenu';
+      label: string;
+      icon?: string;
+      items: ContextMenuEntry[];
     };
 
 export class ContextMenu {
   private el: HTMLElement | null = null;
+  private submenuEl: HTMLElement | null = null;
+  private activeSubTrigger: HTMLElement | null = null;
+  private submenuCloseTimer: number | null = null;
   private onOutsidePointer?: (e: PointerEvent) => void;
   private onKey?: (e: KeyboardEvent) => void;
 
@@ -49,8 +58,101 @@ export class ContextMenu {
   ): void {
     this.hide();
 
+    const menu = this.buildMenu(entries, keymap, onRebindDone, i18n, false);
+    document.body.appendChild(menu);
+    this.el = menu;
+
+    const rect = menu.getBoundingClientRect();
+    let x = clientX;
+    let y = clientY;
+    if (x + rect.width > window.innerWidth - 8) x = window.innerWidth - rect.width - 8;
+    if (y + rect.height > window.innerHeight - 8) y = window.innerHeight - rect.height - 8;
+    menu.style.left = `${Math.max(8, x)}px`;
+    menu.style.top = `${Math.max(8, y)}px`;
+
+    this.onOutsidePointer = (e: PointerEvent) => {
+      const target = e.target as Node;
+      if (this.el?.contains(target) || this.submenuEl?.contains(target)) return;
+      this.hide();
+    };
+    this.onKey = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') {
+        e.stopPropagation();
+        this.hide();
+      }
+    };
+    setTimeout(() => {
+      if (this.onOutsidePointer) window.addEventListener('pointerdown', this.onOutsidePointer, true);
+      if (this.onKey) window.addEventListener('keydown', this.onKey, true);
+    }, 0);
+  }
+
+  private cancelSubmenuClose(): void {
+    if (this.submenuCloseTimer !== null) {
+      window.clearTimeout(this.submenuCloseTimer);
+      this.submenuCloseTimer = null;
+    }
+  }
+
+  private scheduleSubmenuClose(): void {
+    this.cancelSubmenuClose();
+    this.submenuCloseTimer = window.setTimeout(() => this.closeSubmenu(), 140);
+  }
+
+  private closeSubmenu(): void {
+    this.cancelSubmenuClose();
+    if (this.activeSubTrigger) {
+      this.activeSubTrigger.classList.remove('submenu-open');
+      this.activeSubTrigger = null;
+    }
+    if (this.submenuEl) {
+      this.submenuEl.remove();
+      this.submenuEl = null;
+    }
+  }
+
+  private openSubmenu(
+    trigger: HTMLElement,
+    items: ContextMenuEntry[],
+    keymap?: KeymapManager,
+    onRebindDone?: (msg?: string) => void,
+    i18n?: I18nManager
+  ): void {
+    this.cancelSubmenuClose();
+    if (this.activeSubTrigger === trigger && this.submenuEl) return;
+    this.closeSubmenu();
+
+    const sub = this.buildMenu(items, keymap, onRebindDone, i18n, true);
+    sub.addEventListener('pointerenter', () => this.cancelSubmenuClose());
+    sub.addEventListener('pointerleave', () => this.scheduleSubmenuClose());
+    document.body.appendChild(sub);
+    this.submenuEl = sub;
+    this.activeSubTrigger = trigger;
+    trigger.classList.add('submenu-open');
+
+    const tRect = trigger.getBoundingClientRect();
+    const sRect = sub.getBoundingClientRect();
+    let x = tRect.right + 4;
+    if (x + sRect.width > window.innerWidth - 8) {
+      x = tRect.left - sRect.width - 4;
+    }
+    let y = tRect.top - 5;
+    if (y + sRect.height > window.innerHeight - 8) {
+      y = window.innerHeight - sRect.height - 8;
+    }
+    sub.style.left = `${Math.max(8, x)}px`;
+    sub.style.top = `${Math.max(8, y)}px`;
+  }
+
+  private buildMenu(
+    entries: ContextMenuEntry[],
+    keymap?: KeymapManager,
+    onRebindDone?: (msg?: string) => void,
+    i18n?: I18nManager,
+    isSubmenu = false
+  ): HTMLElement {
     const menu = document.createElement('div');
-    menu.className = 'context-menu';
+    menu.className = isSubmenu ? 'context-menu context-submenu' : 'context-menu';
     menu.addEventListener('contextmenu', (e) => e.preventDefault());
 
     for (const entry of entries) {
@@ -63,6 +165,27 @@ export class ContextMenu {
         lbl.className = 'ctx-section-label';
         lbl.textContent = entry.text;
         menu.appendChild(lbl);
+      } else if (entry.type === 'submenu') {
+        const btn = document.createElement('button');
+        btn.className = 'ctx-item';
+        btn.innerHTML = `
+          <span class="ctx-item-left">
+            ${entry.icon ? `<span style="display:flex;opacity:0.85">${entry.icon}</span>` : ''}
+            <span>${entry.label}</span>
+          </span>
+          <span class="ctx-submenu-arrow" style="display:flex;opacity:0.65">${icons.chevronRight(12)}</span>
+        `;
+        btn.addEventListener('pointerenter', () => {
+          this.openSubmenu(btn, entry.items, keymap, onRebindDone, i18n);
+        });
+        btn.addEventListener('pointerleave', () => {
+          this.scheduleSubmenuClose();
+        });
+        btn.addEventListener('click', (ev) => {
+          ev.stopPropagation();
+          this.openSubmenu(btn, entry.items, keymap, onRebindDone, i18n);
+        });
+        menu.appendChild(btn);
       } else if (entry.type === 'shapes') {
         const row = document.createElement('div');
         row.className = 'ctx-shape-row';
@@ -91,6 +214,7 @@ export class ContextMenu {
           }
           row.appendChild(btn);
         }
+        if (!isSubmenu) row.addEventListener('pointerenter', () => this.scheduleSubmenuClose());
         menu.appendChild(row);
       } else if (entry.type === 'size') {
         const wrap = document.createElement('div');
@@ -136,6 +260,7 @@ export class ContextMenu {
         });
         wrap.appendChild(sliderRow);
         wrap.appendChild(presets);
+        if (!isSubmenu) wrap.addEventListener('pointerenter', () => this.scheduleSubmenuClose());
         menu.appendChild(wrap);
       } else if (entry.type === 'colors') {
         const row = document.createElement('div');
@@ -151,6 +276,7 @@ export class ContextMenu {
           });
           row.appendChild(dot);
         }
+        if (!isSubmenu) row.addEventListener('pointerenter', () => this.scheduleSubmenuClose());
         menu.appendChild(row);
       } else if (entry.type === 'item') {
         const btn = document.createElement('button');
@@ -170,6 +296,7 @@ export class ContextMenu {
           </span>
           ${shortcutText ? `<span class="ctx-item-shortcut">${shortcutText}</span>` : ''}
         `;
+        if (!isSubmenu) btn.addEventListener('pointerenter', () => this.scheduleSubmenuClose());
         btn.addEventListener('click', () => {
           if (entry.disabled) return;
           this.hide();
@@ -188,32 +315,7 @@ export class ContextMenu {
       }
     }
 
-    document.body.appendChild(menu);
-    this.el = menu;
-
-    const rect = menu.getBoundingClientRect();
-    let x = clientX;
-    let y = clientY;
-    if (x + rect.width > window.innerWidth - 8) x = window.innerWidth - rect.width - 8;
-    if (y + rect.height > window.innerHeight - 8) y = window.innerHeight - rect.height - 8;
-    menu.style.left = `${Math.max(8, x)}px`;
-    menu.style.top = `${Math.max(8, y)}px`;
-
-    this.onOutsidePointer = (e: PointerEvent) => {
-      if (this.el && !this.el.contains(e.target as Node)) {
-        this.hide();
-      }
-    };
-    this.onKey = (e: KeyboardEvent) => {
-      if (e.key === 'Escape') {
-        e.stopPropagation();
-        this.hide();
-      }
-    };
-    setTimeout(() => {
-      if (this.onOutsidePointer) window.addEventListener('pointerdown', this.onOutsidePointer, true);
-      if (this.onKey) window.addEventListener('keydown', this.onKey, true);
-    }, 0);
+    return menu;
   }
 
   isOpen(): boolean {
@@ -221,6 +323,7 @@ export class ContextMenu {
   }
 
   hide(): void {
+    this.closeSubmenu();
     if (this.onOutsidePointer) {
       window.removeEventListener('pointerdown', this.onOutsidePointer, true);
       this.onOutsidePointer = undefined;

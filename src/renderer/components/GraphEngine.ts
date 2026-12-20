@@ -236,10 +236,14 @@ export class GraphEngine {
   private grabState: {
     nodeIds: string[];
     startMouseWorld: { x: number; y: number };
+    lastMouseWorld: { x: number; y: number };
+    accumDx: number;
+    accumDy: number;
     origins: Map<string, { x: number; y: number }>;
     axisLock: 'none' | 'x' | 'y';
     isDirectDrag?: boolean;   // True when started by pressing & dragging center of a large node (confirms on mouseup!)
     skipUndoOnConfirm?: boolean; // True right after Shift+D so a single Ctrl+Z undoes duplicate + placement
+    shiftFineArmed: boolean;  // Prevents Shift+D's still-held Shift from sticking into fine-precision mode!
   } | null = null;
 
   private knifeState: {
@@ -260,6 +264,7 @@ export class GraphEngine {
     startDist: number;
     originScales: Map<string, number>;
     currentFactor: number;
+    shiftSnapArmed: boolean;
   } | null = null;
 
   private rotateState: {
@@ -269,6 +274,7 @@ export class GraphEngine {
     currentDelta: number;
     nodeIds: string[];
     origins: Map<string, { x: number; y: number; angle: number }>;
+    shiftSnapArmed: boolean;
   } | null = null;
 
   private hoverZone: 'none' | 'center' | 'rim' = 'none';
@@ -1965,10 +1971,14 @@ export class GraphEngine {
     this.grabState = {
       nodeIds: validIds,
       startMouseWorld: { x: this.pointerWorld.x, y: this.pointerWorld.y },
+      lastMouseWorld: { x: this.pointerWorld.x, y: this.pointerWorld.y },
+      accumDx: 0,
+      accumDy: 0,
       origins,
       axisLock: 'none',
       isDirectDrag,
       skipUndoOnConfirm,
+      shiftFineArmed: !this.modifiers.shift,
     };
     this.hoveredNodeId = null;
     this.tooltipEl.classList.remove('visible');
@@ -2109,6 +2119,7 @@ export class GraphEngine {
       currentDelta: 0,
       nodeIds: targetIds,
       origins,
+      shiftSnapArmed: !this.modifiers.shift,
     };
     this.hoveredNodeId = null;
     this.tooltipEl.classList.remove('visible');
@@ -2190,6 +2201,7 @@ export class GraphEngine {
       startDist,
       originScales,
       currentFactor: 1,
+      shiftSnapArmed: !this.modifiers.shift,
     };
     this.hoveredNodeId = null;
     this.tooltipEl.classList.remove('visible');
@@ -2607,7 +2619,7 @@ export class GraphEngine {
       let delta = curAngle - this.rotateState.startMouseAngle;
       while (delta > Math.PI) delta -= Math.PI * 2;
       while (delta < -Math.PI) delta += Math.PI * 2;
-      if (e.shiftKey) {
+      if (e.shiftKey && this.rotateState.shiftSnapArmed) {
         const step = Math.PI / 12;
         delta = Math.round(delta / step) * step;
       }
@@ -2639,7 +2651,7 @@ export class GraphEngine {
         this.pointerWorld.y - this.scaleState.centerWorld.y
       );
       let factor = clamp(dist / this.scaleState.startDist, 0.4, 2.4);
-      if (e.shiftKey) {
+      if (e.shiftKey && this.scaleState.shiftSnapArmed) {
         factor = clamp(Math.round(factor * 10) / 10, 0.4, 2.4);
       }
       this.scaleState.currentFactor = factor;
@@ -2942,22 +2954,13 @@ export class GraphEngine {
       );
 
       if (!hasWorld || ids.some((id) => this.nodes.get(id)?.kind !== 'world')) {
-        entries.push(
-          {
-            type: 'item',
-            label: multi ? this.i18n.t('ctx.duplicateMulti', { n: ids.filter((id) => this.nodes.get(id)?.kind !== 'world').length }) : this.i18n.t('ctx.duplicate'),
-            icon: icons.copy(14),
-            actionId: 'duplicate',
-            onClick: () => void this.duplicateSelected(ids),
-          },
-          {
-            type: 'item',
-            label: this.i18n.t('ctx.copyNodes'),
-            icon: icons.clipboard(14),
-            actionId: 'copyNodes',
-            onClick: () => void this.copySelectedNodes(ids),
-          }
-        );
+        entries.push({
+          type: 'item',
+          label: multi ? this.i18n.t('ctx.duplicateMulti', { n: ids.filter((id) => this.nodes.get(id)?.kind !== 'world').length }) : this.i18n.t('ctx.duplicate'),
+          icon: icons.copy(14),
+          actionId: 'duplicate',
+          onClick: () => void this.duplicateSelected(ids),
+        });
       }
       if (multi) {
         entries.push({
@@ -2968,13 +2971,6 @@ export class GraphEngine {
           onClick: () => this.makeLinkSelected(),
         });
       }
-      entries.push({
-        type: 'item',
-        label: this.i18n.t('ctx.selectLinked'),
-        icon: icons.gitBranch(14),
-        actionId: 'selectLinked',
-        onClick: () => this.selectLinked(hitNode.id),
-      });
 
       if (!isRelayOnly) {
         const commonShape: NodeShape | null = nonRelayIds.every((id) => this.nodes.get(id)?.shape === hitNode.shape)
@@ -3081,39 +3077,42 @@ export class GraphEngine {
         onClick: () => this.frameSelectedOrAll(),
       });
 
-      entries.push(
-        { type: 'separator' },
-        { type: 'label', text: this.i18n.t('ctx.transformResetLabel') },
-        {
-          type: 'item',
-          label: this.i18n.t('ctx.resetRotate'),
-          icon: icons.reset(14),
-          actionId: 'resetRotate',
-          onClick: () => this.resetRotateSelected(ids),
-        },
-        ...(resizableIds.length > 0
-          ? [
-              {
-                type: 'item' as const,
-                label: this.i18n.t('ctx.resetScale'),
-                icon: icons.scale(14),
-                actionId: 'resetScale' as const,
-                onClick: () => this.resetScaleSelected(ids),
-              },
-            ]
-          : []),
-        ...(!multi && hitNode.kind === 'world'
-          ? []
-          : [
-              {
-                type: 'item' as const,
-                label: this.i18n.t('ctx.resetPos'),
-                icon: icons.move(14),
-                actionId: 'resetPos' as const,
-                onClick: () => this.resetPosSelected(ids),
-              },
-            ])
-      );
+      entries.push({
+        type: 'submenu',
+        label: this.i18n.t('ctx.transformResetLabel'),
+        icon: icons.reset(14),
+        items: [
+          {
+            type: 'item',
+            label: this.i18n.t('ctx.resetRotate'),
+            icon: icons.reset(14),
+            actionId: 'resetRotate',
+            onClick: () => this.resetRotateSelected(ids),
+          },
+          ...(resizableIds.length > 0
+            ? [
+                {
+                  type: 'item' as const,
+                  label: this.i18n.t('ctx.resetScale'),
+                  icon: icons.scale(14),
+                  actionId: 'resetScale' as const,
+                  onClick: () => this.resetScaleSelected(ids),
+                },
+              ]
+            : []),
+          ...(!multi && hitNode.kind === 'world'
+            ? []
+            : [
+                {
+                  type: 'item' as const,
+                  label: this.i18n.t('ctx.resetPos'),
+                  icon: icons.move(14),
+                  actionId: 'resetPos' as const,
+                  onClick: () => this.resetPosSelected(ids),
+                },
+              ]),
+        ],
+      });
 
       entries.push({ type: 'separator' });
       if (!multi && hitNode.kind === 'world') {
@@ -3125,29 +3124,20 @@ export class GraphEngine {
           onClick: () => {},
         });
       } else {
-        entries.push(
-          {
-            type: 'item',
-            label: this.i18n.t('ctx.dissolve'),
-            icon: icons.scissors(14),
-            actionId: 'dissolve',
-            onClick: () => void this.dissolveSelected(ids),
-          },
-          {
-            type: 'item',
-            label: multi
-              ? hasWorld
-                ? this.i18n.t('ctx.deleteMultiKeepWorld')
-                : this.i18n.t('ctx.deleteMulti', { n: ids.length })
-              : hitNode.kind === 'relay'
-                ? this.i18n.t('ctx.deleteRelay')
-                : this.i18n.t('ctx.delete'),
-            icon: icons.trash(14),
-            actionId: 'delete',
-            danger: true,
-            onClick: () => this.deleteSelected(ids),
-          }
-        );
+        entries.push({
+          type: 'item',
+          label: multi
+            ? hasWorld
+              ? this.i18n.t('ctx.deleteMultiKeepWorld')
+              : this.i18n.t('ctx.deleteMulti', { n: ids.length })
+            : hitNode.kind === 'relay'
+              ? this.i18n.t('ctx.deleteRelay')
+              : this.i18n.t('ctx.delete'),
+          icon: icons.trash(14),
+          actionId: 'delete',
+          danger: true,
+          onClick: () => this.deleteSelected(ids),
+        });
       }
 
       this.contextMenu.show(e.clientX, e.clientY, entries, this.keymap, afterRebind, this.i18n);
@@ -3200,25 +3190,38 @@ export class GraphEngine {
 
     const canvasMenu: ContextMenuEntry[] = [
       {
-        type: 'item',
-        label: this.i18n.t('ctx.newNoteHere'),
-        icon: icons.plus(14),
-        actionId: 'newNote',
-        onClick: () => this.createNoteAt(world.x, world.y, null, 'large'),
-      },
-      {
-        type: 'item',
-        label: this.i18n.t('ctx.newRelayHere'),
-        icon: icons.relay(14),
-        actionId: 'newRelay',
-        onClick: () => this.createRelayAt(world.x, world.y, null),
-      },
-      {
-        type: 'item',
+        type: 'submenu',
         label: this.i18n.t('ctx.addMenu'),
-        icon: icons.sparkles(14),
-        actionId: 'addMenu',
-        onClick: () => this.openAddMenu(),
+        icon: icons.plus(14),
+        items: [
+          {
+            type: 'item',
+            label: this.i18n.t('ctx.addOrb'),
+            icon: icons.shapeLarge(14),
+            actionId: 'newNote',
+            onClick: () => void this.createNoteAt(world.x, world.y, null, 'large'),
+          },
+          {
+            type: 'item',
+            label: this.i18n.t('ctx.addCard'),
+            icon: icons.shapeRect(14),
+            onClick: () => void this.createNoteAt(world.x, world.y, null, 'rect'),
+          },
+          {
+            type: 'item',
+            label: this.i18n.t('ctx.addDot'),
+            icon: icons.shapeSmall(14),
+            onClick: () => void this.createNoteAt(world.x, world.y, null, 'small'),
+          },
+          { type: 'separator' },
+          {
+            type: 'item',
+            label: this.i18n.t('ctx.addRelay'),
+            icon: icons.relay(14),
+            actionId: 'newRelay',
+            onClick: () => this.createRelayAt(world.x, world.y, null),
+          },
+        ],
       },
       ...(this.clipboard.length > 0
         ? [
@@ -3231,20 +3234,6 @@ export class GraphEngine {
             },
           ]
         : []),
-      { type: 'separator' },
-      {
-        type: 'item',
-        label: this.i18n.t('ctx.boxSelect'),
-        icon: icons.boxSelect(14),
-        actionId: 'boxSelectKey',
-        onClick: () => this.startBoxSelectModal(),
-      },
-      {
-        type: 'item',
-        label: this.i18n.t('ctx.invertSelect'),
-        actionId: 'invertSelect',
-        onClick: () => this.invertSelection(),
-      },
       { type: 'separator' },
     ];
     if (this.groupPath.length > 0) {
@@ -3282,7 +3271,6 @@ export class GraphEngine {
         onClick: () => this.toggleToolbar(),
       },
       { type: 'separator' },
-      { type: 'label', text: `${this.i18n.t('ctx.knifeHint')} · ${this.i18n.t('ctx.rerouteHint')}` },
       {
         type: 'item',
         label: this.i18n.t('ctx.exitVault'),
@@ -3597,6 +3585,11 @@ export class GraphEngine {
 
   private handleKeyUp(e: KeyboardEvent): void {
     this.modifiers = { ctrl: e.ctrlKey, shift: e.shiftKey, alt: e.altKey };
+    if (!e.shiftKey || e.key === 'Shift') {
+      if (this.grabState) this.grabState.shiftFineArmed = true;
+      if (this.rotateState) this.rotateState.shiftSnapArmed = true;
+      if (this.scaleState) this.scaleState.shiftSnapArmed = true;
+    }
     if (e.key === ' ') {
       this.spacePressed = false;
       if (!this.isPanning) this.canvas.style.cursor = this.hoveredNodeId ? 'pointer' : 'default';
@@ -3774,12 +3767,15 @@ export class GraphEngine {
     }
 
     if (this.grabState) {
-      let mdx = this.pointerWorld.x - this.grabState.startMouseWorld.x;
-      let mdy = this.pointerWorld.y - this.grabState.startMouseWorld.y;
-      if (this.modifiers.shift) {
-        mdx *= 0.25;
-        mdy *= 0.25;
-      }
+      const stepDx = this.pointerWorld.x - this.grabState.lastMouseWorld.x;
+      const stepDy = this.pointerWorld.y - this.grabState.lastMouseWorld.y;
+      this.grabState.lastMouseWorld.x = this.pointerWorld.x;
+      this.grabState.lastMouseWorld.y = this.pointerWorld.y;
+      const fineScale = this.modifiers.shift && this.grabState.shiftFineArmed ? 0.25 : 1;
+      this.grabState.accumDx += stepDx * fineScale;
+      this.grabState.accumDy += stepDy * fineScale;
+      let mdx = this.grabState.accumDx;
+      let mdy = this.grabState.accumDy;
       if (this.grabState.axisLock === 'x') mdy = 0;
       if (this.grabState.axisLock === 'y') mdx = 0;
 
@@ -4088,8 +4084,8 @@ export class GraphEngine {
     }
 
     if (this.grabState) {
-      let mdx = this.pointerWorld.x - this.grabState.startMouseWorld.x;
-      let mdy = this.pointerWorld.y - this.grabState.startMouseWorld.y;
+      let mdx = this.grabState.accumDx;
+      let mdy = this.grabState.accumDy;
       if (this.grabState.axisLock === 'x') mdy = 0;
       if (this.grabState.axisLock === 'y') mdx = 0;
       ctx.save();
@@ -4100,8 +4096,12 @@ export class GraphEngine {
         const n = this.nodes.get(id);
         const orig = this.grabState.origins.get(id);
         if (!n || !orig) continue;
-        const tx = orig.x + mdx;
-        const ty = orig.y + mdy;
+        let tx = orig.x + mdx;
+        let ty = orig.y + mdy;
+        if (this.modifiers.ctrl) {
+          tx = Math.round(tx / 32) * 32;
+          ty = Math.round(ty / 32) * 32;
+        }
         if (Math.hypot(tx - n.x, ty - n.y) > 2) {
           ctx.beginPath();
           ctx.moveTo(n.x, n.y);
