@@ -233,7 +233,7 @@ class WoolApp {
           (Math.random() - 0.5) * 140,
           (Math.random() - 0.5) * 140,
           null,
-          'small',
+          'large',
           undefined,
           false
         );
@@ -259,6 +259,21 @@ class WoolApp {
       onCreateNoteFile: async (title) => {
         if (!this.vault) return null;
         return window.woolAPI.createNoteFile(this.vault.path, title?.trim() || this.i18n.t('graph.unnamed'), '');
+      },
+      onReadNoteContent: async (file) => {
+        if (!this.vault) return '';
+        const dirty = this.noteDirtyContent.get(file);
+        if (dirty !== undefined) return dirty;
+        const res = await window.woolAPI.readNoteByFile(this.vault.path, file);
+        return res?.content ?? '';
+      },
+      onCreateNoteWithContent: async (title, content) => {
+        if (!this.vault) return null;
+        return window.woolAPI.createNoteFile(
+          this.vault.path,
+          title?.trim() || this.i18n.t('graph.unnamed'),
+          content
+        );
       },
       onDeleteFiles: (files) => this.deleteFiles(files),
       onRestoreFiles: (files) => this.restoreFiles(files),
@@ -491,6 +506,26 @@ class WoolApp {
 
     const commands: PaletteItem[] = [
       {
+        id: 'cmd:duplicate',
+        label: t('act.duplicate'),
+        meta: formatBinding(this.keymap.get('duplicate'), unset),
+        icon: icons.copy(14),
+        action: () => void this.graphEngine?.duplicateSelected(),
+      },
+      {
+        id: 'cmd:select-linked',
+        label: t('act.selectLinked'),
+        meta: formatBinding(this.keymap.get('selectLinked'), unset),
+        icon: icons.gitBranch(14),
+        action: () => this.graphEngine?.selectLinked(),
+      },
+      {
+        id: 'cmd:invert-select',
+        label: t('act.invertSelect'),
+        meta: formatBinding(this.keymap.get('invertSelect'), unset),
+        action: () => this.graphEngine?.invertSelection(),
+      },
+      {
         id: 'cmd:settings',
         label: t('palette.cmdSettings'),
         meta: t('palette.metaSettings'),
@@ -557,7 +592,7 @@ class WoolApp {
           (Math.random() - 0.5) * 140,
           (Math.random() - 0.5) * 140,
           null,
-          'rect',
+          'large',
           title,
           false
         );

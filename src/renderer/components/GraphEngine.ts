@@ -38,6 +38,18 @@ interface SpaceSnapshot {
   deletedFiles?: Array<{ file: string; content: string }>;
 }
 
+interface GraphClipboardEntry {
+  node: GraphNodeData;
+  fileContents: Record<string, string>;
+}
+
+interface KnifeHit {
+  parentId: string;
+  childId: string;
+  x: number;
+  y: number;
+}
+
 export interface SearchNodeEntry {
   nodeId: string;
   title: string;
@@ -50,6 +62,8 @@ export interface SearchNodeEntry {
 export interface GraphCallbacks {
   onSelectionChange: (selectedIds: string[], primaryId: string | null, isSubgroupWorld: boolean) => void;
   onCreateNoteFile: (title?: string) => Promise<{ file: string; title: string } | null>;
+  onReadNoteContent: (file: string) => Promise<string>;
+  onCreateNoteWithContent: (title: string, content: string) => Promise<{ file: string; title: string } | null>;
   onDeleteFiles: (files: string[]) => Promise<Array<{ file: string; content: string }>>;
   onRestoreFiles: (files: Array<{ file: string; content: string }>) => Promise<void>;
   onRenameCommit: (nodeId: string, newTitle: string) => void;
@@ -103,6 +117,30 @@ function collectFilesFromSubtree(node: GraphNodeData, out: Set<string>): void {
       collectFilesFromSubtree(child, out);
     }
   }
+}
+
+function segmentIntersection(
+  ax: number,
+  ay: number,
+  bx: number,
+  by: number,
+  cx: number,
+  cy: number,
+  dx: number,
+  dy: number
+): { x: number; y: number } | null {
+  const rx = bx - ax;
+  const ry = by - ay;
+  const sx = dx - cx;
+  const sy = dy - cy;
+  const denom = rx * sy - ry * sx;
+  if (Math.abs(denom) < 1e-8) return null;
+  const t = ((cx - ax) * sy - (cy - ay) * sx) / denom;
+  const u = ((cx - ax) * ry - (cy - ay) * rx) / denom;
+  if (t >= 0 && t <= 1 && u >= 0 && u <= 1) {
+    return { x: ax + t * rx, y: ay + t * ry };
+  }
+  return null;
 }
 
 export class GraphEngine {
@@ -201,7 +239,19 @@ export class GraphEngine {
     origins: Map<string, { x: number; y: number }>;
     axisLock: 'none' | 'x' | 'y';
     isDirectDrag?: boolean;   // True when started by pressing & dragging center of a large node (confirms on mouseup!)
+    skipUndoOnConfirm?: boolean; // True right after Shift+D so a single Ctrl+Z undoes duplicate + placement
   } | null = null;
+
+  private knifeState: {
+    mode: 'cut' | 'reroute';
+    points: Array<{ x: number; y: number }>;
+    hits: KnifeHit[];
+  } | null = null;
+  private suppressContextMenuUntil = 0;
+  private boxSelectModal = false;
+  private clipboard: GraphClipboardEntry[] = [];
+  private duplicating = false;
+  private modifiers = { ctrl: false, shift: false, alt: false };
 
   // Blender 'S' scale mode for large spheres & rounded rectangles!
   private scaleState: {
@@ -571,6 +621,8 @@ export class GraphEngine {
     this.cancelGrab(false);
     this.cancelRotate();
     this.cancelScale();
+    this.knifeState = null;
+    this.boxSelectModal = false;
     this.wirePending = null;
     this.boxSelect = null;
     this.closeRenameInput(false);
@@ -962,13 +1014,13 @@ export class GraphEngine {
     this.cb.onToast('已重做');
   }
 
-  // ==================== NODE CREATION (NO AUTO-SELECT, FOCUS STAYS IN GRAPH!) ====================
+  // ==================== NODE CREATION (DEFAULT LARGE ORB, NO AUTO-SELECT!) ====================
   private spawnNoteNearActive(): void {
     const anchor = this.primarySelectedId ? this.nodes.get(this.primarySelectedId) : null;
     const angle = Math.random() * Math.PI * 2;
     const wx = anchor ? anchor.x + Math.cos(angle) * 140 : this.camera.x + (Math.random() - 0.5) * 90;
     const wy = anchor ? anchor.y + Math.sin(angle) * 140 : this.camera.y + (Math.random() - 0.5) * 90;
-    this.createNoteAt(wx, wy, this.primarySelectedId, 'small');
+    this.createNoteAt(wx, wy, this.primarySelectedId, 'large');
   }
 
   private spawnRelayNearActive(): void {
@@ -983,7 +1035,7 @@ export class GraphEngine {
     worldX: number,
     worldY: number,
     parentId: string | null,
-    shape: NodeShape = 'small',
+    shape: NodeShape = 'large',
     customTitle?: string,
     selectAfter = false
   ): Promise<GraphNodeData | null> {
@@ -1303,8 +1355,593 @@ export class GraphEngine {
       list.length === 1 ? Math.max(0.95, Math.min(1.3, this.targetCamera.zoom)) : clamp(fitZoom, 0.25, 1.35);
   }
 
+  // ==================== BLENDER 'SHIFT+D' DUPLICATE, COPY/PASTE, LINK, DISSOLVE, SELECT & RESET ====================
+  private async snapshotNodeFiles(node: GraphNodeData, out: Record<string, string>): Promise<void> {
+    if (node.kind !== 'relay' && node.file && !(node.file in out)) {
+      out[node.file] = await this.cb.onReadNoteContent(node.file);
+    }
+    if (node.childGraph) {
+      for (const child of Object.values(node.childGraph.nodes)) {
+        if (child.kind === 'world') continue;
+        await this.snapshotNodeFiles(child, out);
+      }
+    }
+  }
+
+  private async cloneChildGraphSpace(
+    srcSpace: GraphSpace,
+    newOwnerId: string,
+    newOwnerFile: string | null,
+    newOwnerTitle: string,
+    newOwnerColor: string,
+    fileContents: Record<string, string>
+  ): Promise<GraphSpace> {
+    const idMap = new Map<string, string>();
+    const rawList = Object.values(srcSpace.nodes);
+    for (const r of rawList) {
+      idMap.set(r.id, r.kind === 'world' ? `world:${newOwnerId}` : crypto.randomUUID());
+    }
+    const nextNodes: Record<string, GraphNodeData> = {};
+    for (const r of rawList) {
+      const nextId = idMap.get(r.id)!;
+      if (r.kind === 'world') {
+        nextNodes[nextId] = {
+          ...deepClone(r),
+          id: nextId,
+          file: newOwnerFile,
+          title: newOwnerTitle,
+          color: newOwnerColor,
+          parentId: null,
+          childGraph: undefined,
+        };
+        continue;
+      }
+      let nextFile: string | null = null;
+      let nextTitle = r.title;
+      if (r.kind !== 'relay') {
+        const content = (r.file && fileContents[r.file]) ?? (r.file ? await this.cb.onReadNoteContent(r.file) : '');
+        const created = await this.cb.onCreateNoteWithContent(r.title || this.i18n.t('graph.unnamed'), content);
+        if (!created) continue;
+        nextFile = created.file;
+        nextTitle = created.title;
+      }
+      const nextChildGraph = r.childGraph
+        ? await this.cloneChildGraphSpace(r.childGraph, nextId, nextFile, nextTitle, r.color, fileContents)
+        : undefined;
+      nextNodes[nextId] = {
+        ...deepClone(r),
+        id: nextId,
+        file: nextFile,
+        title: nextTitle,
+        parentId: r.parentId ? idMap.get(r.parentId) ?? null : null,
+        ...(nextChildGraph ? { childGraph: nextChildGraph } : {}),
+      };
+    }
+    return {
+      camera: { ...srcSpace.camera },
+      nodes: nextNodes,
+    };
+  }
+
+  private async instantiateClonedNodes(
+    entries: Array<{ node: GraphNodeData; fileContents: Record<string, string> }>,
+    offsetX: number,
+    offsetY: number,
+    keepExternalParent: boolean
+  ): Promise<RuntimeNode[]> {
+    const idMap = new Map<string, string>();
+    const sourceSet = new Set(entries.map((e) => e.node.id));
+    for (const e of entries) {
+      idMap.set(e.node.id, crypto.randomUUID());
+    }
+
+    const createdRuntime: RuntimeNode[] = [];
+    for (const { node, fileContents } of entries) {
+      const nextId = idMap.get(node.id)!;
+      let nextFile: string | null = null;
+      let nextTitle = node.title;
+      if (node.kind !== 'relay') {
+        const content =
+          (node.file && fileContents[node.file]) ?? (node.file ? await this.cb.onReadNoteContent(node.file) : '');
+        const created = await this.cb.onCreateNoteWithContent(node.title || this.i18n.t('graph.unnamed'), content);
+        if (!created) continue;
+        nextFile = created.file;
+        nextTitle = created.title;
+      }
+
+      const nextChildGraph = node.childGraph
+        ? await this.cloneChildGraphSpace(node.childGraph, nextId, nextFile, nextTitle, node.color, fileContents)
+        : undefined;
+
+      let nextParentId: string | null = null;
+      if (node.parentId) {
+        if (sourceSet.has(node.parentId)) {
+          nextParentId = idMap.get(node.parentId) ?? null;
+        } else if (keepExternalParent && this.nodes.has(node.parentId)) {
+          nextParentId = node.parentId;
+        }
+      }
+
+      const clonedData: GraphNodeData = {
+        ...deepClone(node),
+        id: nextId,
+        kind: node.kind === 'world' ? 'note' : node.kind,
+        file: nextFile,
+        title: nextTitle,
+        parentId: nextParentId,
+        x: node.x + offsetX,
+        y: node.y + offsetY,
+        ...(nextChildGraph ? { childGraph: nextChildGraph } : {}),
+      };
+      const dims = this.computeTargetDims(clonedData);
+      const rn: RuntimeNode = {
+        ...clonedData,
+        vx: 0,
+        vy: 0,
+        gx: 0,
+        gy: 0,
+        animR: dims.r,
+        animW: dims.w,
+        animH: dims.h,
+        spawnGlow: 0.9,
+      };
+      createdRuntime.push(rn);
+    }
+    return createdRuntime;
+  }
+
+  async duplicateSelected(explicitIds?: string[]): Promise<void> {
+    if (this.duplicating) return;
+    if (this.grabState) this.confirmGrab();
+    if (this.rotateState) this.confirmRotate();
+    if (this.scaleState) this.confirmScale();
+
+    const targets = (explicitIds ?? Array.from(this.selectedIds))
+      .map((id) => this.nodes.get(id))
+      .filter((n): n is RuntimeNode => !!n && n.kind !== 'world');
+    if (targets.length === 0) {
+      if ((explicitIds ?? Array.from(this.selectedIds)).some((id) => this.nodes.get(id)?.kind === 'world')) {
+        this.cb.onToast(this.i18n.t('toast.worldNoDelete'));
+      }
+      return;
+    }
+
+    this.duplicating = true;
+    try {
+      const snapBefore = this.captureSnapshot();
+      const entries: Array<{ node: GraphNodeData; fileContents: Record<string, string> }> = [];
+      for (const n of targets) {
+        const raw = this.getNode(n.id)!;
+        const fileContents: Record<string, string> = {};
+        await this.snapshotNodeFiles(raw, fileContents);
+        entries.push({ node: raw, fileContents });
+      }
+
+      const created = await this.instantiateClonedNodes(entries, 28, 28, true);
+      if (created.length === 0) return;
+
+      this.pushUndo(snapBefore);
+      const newIds: string[] = [];
+      for (const rn of created) {
+        this.nodes.set(rn.id, rn);
+        newIds.push(rn.id);
+        if (rn.parentId) this.pulses.push({ fromId: rn.parentId, toId: rn.id, t: 0 });
+      }
+      this.selectedIds = new Set(newIds);
+      this.primarySelectedId = newIds[newIds.length - 1];
+      this.cb.onSelectionChange(newIds, this.primarySelectedId, this.groupPath.length > 0);
+      this.cb.onRelationsChanged();
+      this.cb.onGraphDirty();
+      this.startGrab(newIds, false, true);
+      this.cb.onToast(this.i18n.t('toast.duplicated', { n: newIds.length }));
+    } finally {
+      this.duplicating = false;
+    }
+  }
+
+  async copySelectedNodes(explicitIds?: string[]): Promise<void> {
+    const targets = (explicitIds ?? Array.from(this.selectedIds))
+      .map((id) => this.nodes.get(id))
+      .filter((n): n is RuntimeNode => !!n && n.kind !== 'world');
+    if (targets.length === 0) return;
+
+    const entries: GraphClipboardEntry[] = [];
+    for (const n of targets) {
+      const raw = this.getNode(n.id)!;
+      const fileContents: Record<string, string> = {};
+      await this.snapshotNodeFiles(raw, fileContents);
+      entries.push({ node: deepClone(raw), fileContents });
+    }
+    this.clipboard = entries;
+    this.cb.onToast(this.i18n.t('toast.copiedNodes', { n: entries.length }));
+  }
+
+  async pasteNodes(): Promise<void> {
+    if (this.duplicating) return;
+    if (this.clipboard.length === 0) {
+      this.cb.onToast(this.i18n.t('toast.clipboardEmpty'));
+      return;
+    }
+    this.duplicating = true;
+    try {
+      const snapBefore = this.captureSnapshot();
+      let cx = 0;
+      let cy = 0;
+      for (const e of this.clipboard) {
+        cx += e.node.x;
+        cy += e.node.y;
+      }
+      cx /= this.clipboard.length;
+      cy /= this.clipboard.length;
+      const offsetX = this.pointerWorld.x - cx;
+      const offsetY = this.pointerWorld.y - cy;
+
+      const created = await this.instantiateClonedNodes(this.clipboard, offsetX, offsetY, false);
+      if (created.length === 0) return;
+
+      this.pushUndo(snapBefore);
+      const newIds: string[] = [];
+      for (const rn of created) {
+        this.nodes.set(rn.id, rn);
+        newIds.push(rn.id);
+        if (rn.parentId) this.pulses.push({ fromId: rn.parentId, toId: rn.id, t: 0 });
+      }
+      this.selectedIds = new Set(newIds);
+      this.primarySelectedId = newIds[newIds.length - 1];
+      this.cb.onSelectionChange(newIds, this.primarySelectedId, this.groupPath.length > 0);
+      this.cb.onRelationsChanged();
+      this.cb.onGraphDirty();
+      this.updateModePill();
+      this.cb.onToast(this.i18n.t('toast.pastedNodes', { n: newIds.length }));
+      this.focusCanvas();
+    } finally {
+      this.duplicating = false;
+    }
+  }
+
+  async dissolveSelected(explicitIds?: string[]): Promise<void> {
+    const rawIds = explicitIds ?? Array.from(this.selectedIds);
+    const targets = rawIds
+      .map((id) => this.nodes.get(id))
+      .filter((n): n is RuntimeNode => !!n && n.kind !== 'world');
+    if (targets.length === 0) {
+      if (rawIds.some((id) => this.nodes.get(id)?.kind === 'world')) {
+        this.cb.onToast(this.i18n.t('toast.worldNoDelete'));
+      }
+      return;
+    }
+
+    const snapBefore = this.captureSnapshot();
+    const filesToDelete = new Set<string>();
+    for (const t of targets) collectFilesFromSubtree(t, filesToDelete);
+    snapBefore.deletedFiles =
+      filesToDelete.size > 0 ? await this.cb.onDeleteFiles(Array.from(filesToDelete)) : [];
+    this.pushUndo(snapBefore);
+
+    const targetSet = new Set(targets.map((n) => n.id));
+    for (const n of this.nodes.values()) {
+      if (n.parentId && targetSet.has(n.parentId)) {
+        let p = this.nodes.get(n.parentId)?.parentId ?? null;
+        while (p && targetSet.has(p)) {
+          p = this.nodes.get(p)?.parentId ?? null;
+        }
+        n.parentId = p;
+        if (p) this.pulses.push({ fromId: p, toId: n.id, t: 0 });
+      }
+    }
+    for (const id of targetSet) {
+      this.nodes.delete(id);
+      this.selectedIds.delete(id);
+    }
+    if (this.primarySelectedId && targetSet.has(this.primarySelectedId)) {
+      this.primarySelectedId = this.selectedIds.size > 0 ? Array.from(this.selectedIds)[0] : null;
+    }
+    this.cb.onSelectionChange(Array.from(this.selectedIds), this.primarySelectedId, this.groupPath.length > 0);
+    this.cb.onRelationsChanged();
+    this.cb.onGraphDirty();
+    this.updateModePill();
+    this.cb.onToast(
+      targets.length === 1
+        ? this.i18n.t('toast.dissolvedOne', {
+            name: targets[0].kind === 'relay' ? this.i18n.t('graph.relayName') : targets[0].title || this.i18n.t('graph.unnamed'),
+          })
+        : this.i18n.t('toast.dissolvedMulti', { n: targets.length }),
+      this.i18n.t('toast.undoBtn'),
+      () => this.undo()
+    );
+    this.focusCanvas();
+  }
+
+  makeLinkSelected(): void {
+    const ids = Array.from(this.selectedIds).filter((id) => this.nodes.has(id));
+    if (ids.length < 2) {
+      this.cb.onToast(this.i18n.t('toast.linkNeedTwo'));
+      return;
+    }
+    const worldId = ids.find((id) => this.nodes.get(id)?.kind === 'world');
+    const parentId =
+      worldId ?? (this.primarySelectedId && ids.includes(this.primarySelectedId) ? this.primarySelectedId : ids[0]);
+    const parent = this.nodes.get(parentId);
+    if (!parent) return;
+
+    const toLink: RuntimeNode[] = [];
+    for (const id of ids) {
+      if (id === parentId) continue;
+      const child = this.nodes.get(id);
+      if (!child || child.kind === 'world') continue;
+      if (child.parentId === parentId) continue;
+      if (this.isDescendant(parentId, id)) continue;
+      toLink.push(child);
+    }
+
+    if (toLink.length === 0) {
+      this.cb.onToast(this.i18n.t('toast.linkNone'));
+      return;
+    }
+    this.pushUndo();
+    for (const child of toLink) {
+      child.parentId = parentId;
+      child.spawnGlow = 0.6;
+      this.pulses.push({ fromId: parentId, toId: child.id, t: 0 });
+    }
+    parent.spawnGlow = 0.85;
+    this.cb.onRelationsChanged();
+    this.cb.onGraphDirty();
+    const pName = parent.kind === 'relay' ? this.i18n.t('graph.relayName') : parent.title || this.i18n.t('graph.unnamed');
+    this.cb.onToast(this.i18n.t('toast.linkedCount', { n: toLink.length, name: pName }), this.i18n.t('toast.undoBtn'), () => this.undo());
+  }
+
+  selectLinked(seedId?: string): void {
+    const seeds = seedId
+      ? [seedId]
+      : this.hoveredNodeId
+        ? [this.hoveredNodeId]
+        : Array.from(this.selectedIds);
+    if (seeds.length === 0) return;
+
+    const visited = new Set<string>();
+    const queue = seeds.filter((id) => this.nodes.has(id));
+    for (const id of queue) visited.add(id);
+
+    while (queue.length > 0) {
+      const curId = queue.shift()!;
+      const cur = this.nodes.get(curId);
+      if (cur?.parentId && this.nodes.has(cur.parentId) && !visited.has(cur.parentId)) {
+        visited.add(cur.parentId);
+        queue.push(cur.parentId);
+      }
+      for (const n of this.nodes.values()) {
+        if (n.parentId === curId && !visited.has(n.id)) {
+          visited.add(n.id);
+          queue.push(n.id);
+        }
+      }
+    }
+
+    this.selectedIds = visited;
+    this.primarySelectedId = seeds[seeds.length - 1] ?? Array.from(visited)[0] ?? null;
+    this.cb.onSelectionChange(Array.from(visited), this.primarySelectedId, this.groupPath.length > 0);
+    this.updateModePill();
+    this.cb.onToast(this.i18n.t('toast.selectLinked', { n: visited.size }));
+  }
+
+  invertSelection(): void {
+    const next = new Set<string>();
+    for (const id of this.nodes.keys()) {
+      if (!this.selectedIds.has(id)) next.add(id);
+    }
+    this.selectedIds = next;
+    this.primarySelectedId = next.size > 0 ? Array.from(next)[next.size - 1] : null;
+    this.cb.onSelectionChange(Array.from(next), this.primarySelectedId, this.groupPath.length > 0);
+    this.updateModePill();
+    this.cb.onToast(this.i18n.t('toast.invertedSelect', { n: next.size }));
+  }
+
+  resetPosSelected(explicitIds?: string[]): void {
+    const ids = (explicitIds ?? Array.from(this.selectedIds)).filter((id) => {
+      const n = this.nodes.get(id);
+      return !!n && n.kind !== 'world';
+    });
+    if (ids.length === 0) return;
+    this.pushUndo();
+    const radius = ids.length > 1 ? 65 : 0;
+    ids.forEach((id, idx) => {
+      const n = this.nodes.get(id)!;
+      const ang = (idx / ids.length) * Math.PI * 2;
+      n.x = Math.cos(ang) * radius;
+      n.y = Math.sin(ang) * radius;
+      n.vx = 0;
+      n.vy = 0;
+      n.spawnGlow = 0.5;
+    });
+    this.cb.onGraphDirty();
+    this.cb.onToast(this.i18n.t('toast.resetPos'));
+  }
+
+  resetRotateSelected(explicitIds?: string[]): void {
+    const ids = (explicitIds ?? Array.from(this.selectedIds)).filter((id) => {
+      const n = this.nodes.get(id);
+      return !!n && Math.abs(n.angle ?? 0) > 1e-4;
+    });
+    if (ids.length === 0) return;
+    this.pushUndo();
+    for (const id of ids) {
+      const n = this.nodes.get(id)!;
+      n.angle = 0;
+      n.spawnGlow = 0.45;
+    }
+    this.cb.onGraphDirty();
+    this.cb.onToast(this.i18n.t('toast.resetRotate'));
+  }
+
+  resetScaleSelected(explicitIds?: string[]): void {
+    const ids = (explicitIds ?? Array.from(this.selectedIds)).filter((id) => {
+      const n = this.nodes.get(id);
+      return !!n && n.kind !== 'relay' && (n.shape === 'large' || n.shape === 'rect');
+    });
+    if (ids.length === 0) return;
+    this.pushUndo();
+    for (const id of ids) {
+      const n = this.nodes.get(id)!;
+      n.sizeScale = n.shape === 'large' ? 0.85 : 1;
+      n.spawnGlow = 0.45;
+    }
+    this.cb.onGraphDirty();
+    this.cb.onToast(this.i18n.t('toast.resetScale'));
+  }
+
+  startBoxSelectModal(): void {
+    if (this.grabState) this.cancelGrab(true);
+    if (this.rotateState) this.cancelRotate();
+    if (this.scaleState) this.cancelScale();
+    this.boxSelectModal = !this.boxSelectModal;
+    this.canvas.style.cursor = this.boxSelectModal ? 'crosshair' : 'default';
+    this.updateModePill();
+  }
+
+  openAddMenu(): void {
+    const rect = this.canvas.getBoundingClientRect();
+    const clientX = rect.left + clamp(this.pointerScreen.x || this.width / 2, 24, this.width - 24);
+    const clientY = rect.top + clamp(this.pointerScreen.y || this.height / 2, 24, this.height - 24);
+    const wx = this.pointerWorld.x;
+    const wy = this.pointerWorld.y;
+    const parentId = this.primarySelectedId;
+    const entries: ContextMenuEntry[] = [
+      { type: 'label', text: this.i18n.t('ctx.addMenu') },
+      {
+        type: 'item',
+        label: this.i18n.t('ctx.addOrb'),
+        icon: icons.shapeLarge(14),
+        actionId: 'newNote',
+        onClick: () => void this.createNoteAt(wx, wy, parentId, 'large'),
+      },
+      {
+        type: 'item',
+        label: this.i18n.t('ctx.addCard'),
+        icon: icons.shapeRect(14),
+        onClick: () => void this.createNoteAt(wx, wy, parentId, 'rect'),
+      },
+      {
+        type: 'item',
+        label: this.i18n.t('ctx.addDot'),
+        icon: icons.shapeSmall(14),
+        onClick: () => void this.createNoteAt(wx, wy, parentId, 'small'),
+      },
+      { type: 'separator' },
+      {
+        type: 'item',
+        label: this.i18n.t('ctx.addRelay'),
+        icon: icons.relay(14),
+        actionId: 'newRelay',
+        onClick: () => this.createRelayAt(wx, wy, parentId),
+      },
+    ];
+    this.contextMenu.show(clientX, clientY, entries, this.keymap, (msg) => {
+      if (msg) this.cb.onToast(msg);
+      this.focusCanvas();
+    }, this.i18n);
+  }
+
+  private updateKnifeHits(): void {
+    if (!this.knifeState || this.knifeState.points.length < 2) return;
+    const pts = this.knifeState.points;
+    const hitByChild = new Map<string, KnifeHit>();
+
+    for (const child of this.nodes.values()) {
+      if (!child.parentId) continue;
+      const parent = this.nodes.get(child.parentId);
+      if (!parent) continue;
+      const start = this.pointOnNodeBoundary(parent, child.x, child.y, 1);
+      const end = this.pointOnNodeBoundary(child, parent.x, parent.y, 2);
+
+      for (let i = 0; i < pts.length - 1; i++) {
+        const ix = segmentIntersection(
+          pts[i].x,
+          pts[i].y,
+          pts[i + 1].x,
+          pts[i + 1].y,
+          start.x,
+          start.y,
+          end.x,
+          end.y
+        );
+        if (ix) {
+          hitByChild.set(child.id, { parentId: parent.id, childId: child.id, x: ix.x, y: ix.y });
+          break;
+        }
+      }
+    }
+
+    this.knifeState.hits = Array.from(hitByChild.values());
+    this.updateModePill();
+  }
+
+  private finishKnife(): void {
+    if (!this.knifeState) return;
+    const { mode, hits } = this.knifeState;
+    this.knifeState = null;
+    this.suppressContextMenuUntil = performance.now() + 180;
+    this.canvas.style.cursor = this.hoveredNodeId ? 'pointer' : 'default';
+
+    if (hits.length === 0) {
+      this.updateModePill();
+      return;
+    }
+
+    this.pushUndo();
+    if (mode === 'cut') {
+      for (const h of hits) {
+        const child = this.nodes.get(h.childId);
+        if (child && child.parentId === h.parentId) {
+          child.parentId = null;
+          child.spawnGlow = 0.45;
+        }
+      }
+      this.cb.onRelationsChanged();
+      this.cb.onGraphDirty();
+      this.cb.onToast(this.i18n.t('toast.cutLinks', { n: hits.length }), this.i18n.t('toast.undoBtn'), () => this.undo());
+    } else {
+      for (const h of hits) {
+        const parent = this.nodes.get(h.parentId);
+        const child = this.nodes.get(h.childId);
+        if (!parent || !child || child.parentId !== h.parentId) continue;
+        const id = crypto.randomUUID();
+        const rn: RuntimeNode = {
+          id,
+          kind: 'relay',
+          file: null,
+          title: '',
+          shape: 'small',
+          sizeScale: 1,
+          color: '#9a9aa6',
+          parentId: parent.id,
+          pinned: false,
+          x: h.x,
+          y: h.y,
+          vx: 0,
+          vy: 0,
+          gx: 0,
+          gy: 0,
+          animR: 8,
+          animW: 16,
+          animH: 16,
+          spawnGlow: 1.0,
+        };
+        this.nodes.set(id, rn);
+        child.parentId = id;
+        this.pulses.push({ fromId: parent.id, toId: id, t: 0 });
+        this.pulses.push({ fromId: id, toId: child.id, t: 0 });
+      }
+      this.cb.onRelationsChanged();
+      this.cb.onGraphDirty();
+      this.cb.onToast(this.i18n.t('toast.reroutedLinks', { n: hits.length }), this.i18n.t('toast.undoBtn'), () => this.undo());
+    }
+    this.updateModePill();
+    this.focusCanvas();
+  }
+
   // ==================== BLENDER 'G' GRAB MODE ====================
-  startGrab(explicitIds?: string[], isDirectDrag = false): void {
+  startGrab(explicitIds?: string[], isDirectDrag = false, skipUndoOnConfirm = false): void {
     const ids = explicitIds ?? Array.from(this.selectedIds);
     if (ids.length === 0) return;
     if (this.rotateState) this.cancelRotate();
@@ -1331,6 +1968,7 @@ export class GraphEngine {
       origins,
       axisLock: 'none',
       isDirectDrag,
+      skipUndoOnConfirm,
     };
     this.hoveredNodeId = null;
     this.tooltipEl.classList.remove('visible');
@@ -1345,7 +1983,7 @@ export class GraphEngine {
       const orig = this.grabState!.origins.get(id);
       return n && orig && Math.hypot(n.x - orig.x, n.y - orig.y) > 0.5;
     });
-    if (moved) {
+    if (moved && !this.grabState.skipUndoOnConfirm) {
       const snap = this.captureSnapshot();
       for (const [id, orig] of this.grabState.origins.entries()) {
         if (snap.nodes[id]) {
@@ -1354,6 +1992,8 @@ export class GraphEngine {
         }
       }
       this.pushUndo(snap);
+      this.cb.onGraphDirty();
+    } else if (moved) {
       this.cb.onGraphDirty();
     }
     for (const id of this.grabState.nodeIds) {
@@ -1832,6 +2472,46 @@ export class GraphEngine {
       return;
     }
 
+    // Blender Ctrl+RMB drag = Knife Cut Links; Shift+RMB drag = Add Reroute on crossed links!
+    if (e.button === 2 && (e.ctrlKey || e.shiftKey)) {
+      e.preventDefault();
+      this.suppressContextMenuUntil = Infinity;
+      this.knifeState = {
+        mode: e.ctrlKey ? 'cut' : 'reroute',
+        points: [{ x: this.pointerWorld.x, y: this.pointerWorld.y }],
+        hits: [],
+      };
+      this.hoveredNodeId = null;
+      this.hoveredEdge = null;
+      this.tooltipEl.classList.remove('visible');
+      this.canvas.style.cursor = 'crosshair';
+      this.updateModePill();
+      return;
+    }
+
+    if (this.boxSelectModal) {
+      if (e.button === 2) {
+        e.preventDefault();
+        this.suppressContextMenuUntil = performance.now() + 180;
+        this.boxSelectModal = false;
+        this.canvas.style.cursor = 'default';
+        this.updateModePill();
+        return;
+      }
+      if (e.button === 0) {
+        e.preventDefault();
+        this.boxSelect = {
+          startSX: this.pointerScreen.x,
+          startSY: this.pointerScreen.y,
+          currSX: this.pointerScreen.x,
+          currSY: this.pointerScreen.y,
+          shiftKey: e.shiftKey,
+          active: true,
+        };
+        return;
+      }
+    }
+
     if (e.button === 1 || (e.button === 0 && this.spacePressed)) {
       e.preventDefault();
       if (e.button === 1 && e.ctrlKey) {
@@ -1889,7 +2569,17 @@ export class GraphEngine {
   }
 
   private handlePointerMove(e: PointerEvent): void {
+    this.modifiers = { ctrl: e.ctrlKey, shift: e.shiftKey, alt: e.altKey };
     this.updatePointerFromEvent(e);
+
+    if (this.knifeState) {
+      const last = this.knifeState.points[this.knifeState.points.length - 1];
+      if (!last || Math.hypot(this.pointerWorld.x - last.x, this.pointerWorld.y - last.y) >= 3 / this.camera.zoom) {
+        this.knifeState.points.push({ x: this.pointerWorld.x, y: this.pointerWorld.y });
+        this.updateKnifeHits();
+      }
+      return;
+    }
 
     if (this.isPanning) {
       const dx = (e.clientX - this.panStart.sx) / this.camera.zoom;
@@ -1948,7 +2638,10 @@ export class GraphEngine {
         this.pointerWorld.x - this.scaleState.centerWorld.x,
         this.pointerWorld.y - this.scaleState.centerWorld.y
       );
-      const factor = clamp(dist / this.scaleState.startDist, 0.4, 2.4);
+      let factor = clamp(dist / this.scaleState.startDist, 0.4, 2.4);
+      if (e.shiftKey) {
+        factor = clamp(Math.round(factor * 10) / 10, 0.4, 2.4);
+      }
       this.scaleState.currentFactor = factor;
       for (const id of this.scaleState.nodeIds) {
         const n = this.nodes.get(id);
@@ -2036,6 +2729,10 @@ export class GraphEngine {
   }
 
   private handlePointerUp(e: PointerEvent): void {
+    if (this.knifeState && e.button === 2) {
+      this.finishKnife();
+      return;
+    }
     if (this.grabState?.isDirectDrag && e.button === 0) {
       this.confirmGrab();
       return;
@@ -2096,6 +2793,10 @@ export class GraphEngine {
     if (this.boxSelect) {
       const box = this.boxSelect;
       this.boxSelect = null;
+      if (this.boxSelectModal) {
+        this.boxSelectModal = false;
+        this.canvas.style.cursor = this.hoveredNodeId ? 'pointer' : 'default';
+      }
       if (box.active) {
         const minX = Math.min(box.startSX, box.currSX);
         const maxX = Math.max(box.startSX, box.currSX);
@@ -2142,12 +2843,16 @@ export class GraphEngine {
       }
       return;
     }
-    // Double-click empty canvas creates a note WITHOUT auto-selecting it!
-    this.createNoteAt(wx, wy, null, 'small', undefined, false);
+    // Double-click empty canvas creates a large-orb note WITHOUT auto-selecting it!
+    this.createNoteAt(wx, wy, null, 'large', undefined, false);
   }
 
   private handleContextMenu(e: MouseEvent): void {
     e.preventDefault();
+    if (this.knifeState || performance.now() < this.suppressContextMenuUntil) {
+      this.suppressContextMenuUntil = 0;
+      return;
+    }
     this.tooltipEl.classList.remove('visible');
     if (this.grabState) {
       this.cancelGrab(true);
@@ -2236,6 +2941,41 @@ export class GraphEngine {
         }
       );
 
+      if (!hasWorld || ids.some((id) => this.nodes.get(id)?.kind !== 'world')) {
+        entries.push(
+          {
+            type: 'item',
+            label: multi ? this.i18n.t('ctx.duplicateMulti', { n: ids.filter((id) => this.nodes.get(id)?.kind !== 'world').length }) : this.i18n.t('ctx.duplicate'),
+            icon: icons.copy(14),
+            actionId: 'duplicate',
+            onClick: () => void this.duplicateSelected(ids),
+          },
+          {
+            type: 'item',
+            label: this.i18n.t('ctx.copyNodes'),
+            icon: icons.clipboard(14),
+            actionId: 'copyNodes',
+            onClick: () => void this.copySelectedNodes(ids),
+          }
+        );
+      }
+      if (multi) {
+        entries.push({
+          type: 'item',
+          label: this.i18n.t('ctx.makeLink'),
+          icon: icons.link(14),
+          actionId: 'makeLink',
+          onClick: () => this.makeLinkSelected(),
+        });
+      }
+      entries.push({
+        type: 'item',
+        label: this.i18n.t('ctx.selectLinked'),
+        icon: icons.gitBranch(14),
+        actionId: 'selectLinked',
+        onClick: () => this.selectLinked(hitNode.id),
+      });
+
       if (!isRelayOnly) {
         const commonShape: NodeShape | null = nonRelayIds.every((id) => this.nodes.get(id)?.shape === hitNode.shape)
           ? hitNode.shape
@@ -2301,7 +3041,7 @@ export class GraphEngine {
             icon: icons.plus(14),
             onClick: () => {
               const ang = Math.random() * Math.PI * 2;
-              this.createNoteAt(hitNode.x + Math.cos(ang) * 135, hitNode.y + Math.sin(ang) * 135, hitNode.id, 'small');
+              this.createNoteAt(hitNode.x + Math.cos(ang) * 135, hitNode.y + Math.sin(ang) * 135, hitNode.id, 'large');
             },
           },
           {
@@ -2341,6 +3081,40 @@ export class GraphEngine {
         onClick: () => this.frameSelectedOrAll(),
       });
 
+      entries.push(
+        { type: 'separator' },
+        { type: 'label', text: this.i18n.t('ctx.transformResetLabel') },
+        {
+          type: 'item',
+          label: this.i18n.t('ctx.resetRotate'),
+          icon: icons.reset(14),
+          actionId: 'resetRotate',
+          onClick: () => this.resetRotateSelected(ids),
+        },
+        ...(resizableIds.length > 0
+          ? [
+              {
+                type: 'item' as const,
+                label: this.i18n.t('ctx.resetScale'),
+                icon: icons.scale(14),
+                actionId: 'resetScale' as const,
+                onClick: () => this.resetScaleSelected(ids),
+              },
+            ]
+          : []),
+        ...(!multi && hitNode.kind === 'world'
+          ? []
+          : [
+              {
+                type: 'item' as const,
+                label: this.i18n.t('ctx.resetPos'),
+                icon: icons.move(14),
+                actionId: 'resetPos' as const,
+                onClick: () => this.resetPosSelected(ids),
+              },
+            ])
+      );
+
       entries.push({ type: 'separator' });
       if (!multi && hitNode.kind === 'world') {
         entries.push({
@@ -2351,20 +3125,29 @@ export class GraphEngine {
           onClick: () => {},
         });
       } else {
-        entries.push({
-          type: 'item',
-          label: multi
-            ? hasWorld
-              ? this.i18n.t('ctx.deleteMultiKeepWorld')
-              : this.i18n.t('ctx.deleteMulti', { n: ids.length })
-            : hitNode.kind === 'relay'
-              ? this.i18n.t('ctx.deleteRelay')
-              : this.i18n.t('ctx.delete'),
-          icon: icons.trash(14),
-          actionId: 'delete',
-          danger: true,
-          onClick: () => this.deleteSelected(ids),
-        });
+        entries.push(
+          {
+            type: 'item',
+            label: this.i18n.t('ctx.dissolve'),
+            icon: icons.scissors(14),
+            actionId: 'dissolve',
+            onClick: () => void this.dissolveSelected(ids),
+          },
+          {
+            type: 'item',
+            label: multi
+              ? hasWorld
+                ? this.i18n.t('ctx.deleteMultiKeepWorld')
+                : this.i18n.t('ctx.deleteMulti', { n: ids.length })
+              : hitNode.kind === 'relay'
+                ? this.i18n.t('ctx.deleteRelay')
+                : this.i18n.t('ctx.delete'),
+            icon: icons.trash(14),
+            actionId: 'delete',
+            danger: true,
+            onClick: () => this.deleteSelected(ids),
+          }
+        );
       }
 
       this.contextMenu.show(e.clientX, e.clientY, entries, this.keymap, afterRebind, this.i18n);
@@ -2421,7 +3204,7 @@ export class GraphEngine {
         label: this.i18n.t('ctx.newNoteHere'),
         icon: icons.plus(14),
         actionId: 'newNote',
-        onClick: () => this.createNoteAt(world.x, world.y, null, 'small'),
+        onClick: () => this.createNoteAt(world.x, world.y, null, 'large'),
       },
       {
         type: 'item',
@@ -2429,6 +3212,38 @@ export class GraphEngine {
         icon: icons.relay(14),
         actionId: 'newRelay',
         onClick: () => this.createRelayAt(world.x, world.y, null),
+      },
+      {
+        type: 'item',
+        label: this.i18n.t('ctx.addMenu'),
+        icon: icons.sparkles(14),
+        actionId: 'addMenu',
+        onClick: () => this.openAddMenu(),
+      },
+      ...(this.clipboard.length > 0
+        ? [
+            {
+              type: 'item' as const,
+              label: this.i18n.t('ctx.pasteNodes', { n: this.clipboard.length }),
+              icon: icons.clipboard(14),
+              actionId: 'pasteNodes' as const,
+              onClick: () => void this.pasteNodes(),
+            },
+          ]
+        : []),
+      { type: 'separator' },
+      {
+        type: 'item',
+        label: this.i18n.t('ctx.boxSelect'),
+        icon: icons.boxSelect(14),
+        actionId: 'boxSelectKey',
+        onClick: () => this.startBoxSelectModal(),
+      },
+      {
+        type: 'item',
+        label: this.i18n.t('ctx.invertSelect'),
+        actionId: 'invertSelect',
+        onClick: () => this.invertSelection(),
       },
       { type: 'separator' },
     ];
@@ -2467,6 +3282,7 @@ export class GraphEngine {
         onClick: () => this.toggleToolbar(),
       },
       { type: 'separator' },
+      { type: 'label', text: `${this.i18n.t('ctx.knifeHint')} · ${this.i18n.t('ctx.rerouteHint')}` },
       {
         type: 'item',
         label: this.i18n.t('ctx.exitVault'),
@@ -2479,10 +3295,31 @@ export class GraphEngine {
   }
 
   private handleKeyDown(e: KeyboardEvent): void {
+    this.modifiers = { ctrl: e.ctrlKey, shift: e.shiftKey, alt: e.altKey };
     if (e.isComposing || this.renameInputEl) return;
     if (this.cb.shouldIgnoreShortcuts()) return;
 
     const lower = e.key.toLowerCase();
+
+    if (this.knifeState) {
+      if (lower === 'escape') {
+        e.preventDefault();
+        this.knifeState = null;
+        this.suppressContextMenuUntil = performance.now() + 180;
+        this.canvas.style.cursor = this.hoveredNodeId ? 'pointer' : 'default';
+        this.updateModePill();
+      }
+      return;
+    }
+
+    if (this.boxSelectModal && lower === 'escape') {
+      e.preventDefault();
+      this.boxSelectModal = false;
+      this.boxSelect = null;
+      this.canvas.style.cursor = 'default';
+      this.updateModePill();
+      return;
+    }
 
     // Active G grab modal controls
     if (this.grabState) {
@@ -2598,9 +3435,81 @@ export class GraphEngine {
       }
       return;
     }
-    if (this.keymap.matches('newNote', e) || (e.shiftKey && lower === 'a')) {
+    if (this.keymap.matches('duplicate', e)) {
+      if (this.selectedIds.size > 0) {
+        e.preventDefault();
+        void this.duplicateSelected();
+      }
+      return;
+    }
+    if (this.keymap.matches('copyNodes', e)) {
+      if (this.selectedIds.size > 0) {
+        e.preventDefault();
+        void this.copySelectedNodes();
+      }
+      return;
+    }
+    if (this.keymap.matches('pasteNodes', e)) {
       e.preventDefault();
-      this.createNoteAt(this.pointerWorld.x, this.pointerWorld.y, this.primarySelectedId, 'small');
+      void this.pasteNodes();
+      return;
+    }
+    if (this.keymap.matches('dissolve', e)) {
+      if (this.selectedIds.size > 0) {
+        e.preventDefault();
+        void this.dissolveSelected();
+      }
+      return;
+    }
+    if (this.keymap.matches('addMenu', e)) {
+      e.preventDefault();
+      this.openAddMenu();
+      return;
+    }
+    if (this.keymap.matches('makeLink', e)) {
+      e.preventDefault();
+      this.makeLinkSelected();
+      return;
+    }
+    if (this.keymap.matches('selectLinked', e)) {
+      e.preventDefault();
+      this.selectLinked();
+      return;
+    }
+    if (this.keymap.matches('invertSelect', e)) {
+      e.preventDefault();
+      this.invertSelection();
+      return;
+    }
+    if (this.keymap.matches('boxSelectKey', e)) {
+      e.preventDefault();
+      this.startBoxSelectModal();
+      return;
+    }
+    if (this.keymap.matches('resetPos', e)) {
+      if (this.selectedIds.size > 0) {
+        e.preventDefault();
+        this.resetPosSelected();
+      }
+      return;
+    }
+    if (this.keymap.matches('resetRotate', e)) {
+      if (this.selectedIds.size > 0) {
+        e.preventDefault();
+        this.resetRotateSelected();
+      }
+      return;
+    }
+    if (this.keymap.matches('resetScale', e)) {
+      if (this.selectedIds.size > 0) {
+        e.preventDefault();
+        this.resetScaleSelected();
+      }
+      return;
+    }
+    if (this.keymap.matches('newNote', e)) {
+      e.preventDefault();
+      this.createNoteAt(this.pointerWorld.x, this.pointerWorld.y, this.primarySelectedId, 'large');
       return;
     }
     if (this.keymap.matches('newRelay', e)) {
@@ -2687,6 +3596,7 @@ export class GraphEngine {
   }
 
   private handleKeyUp(e: KeyboardEvent): void {
+    this.modifiers = { ctrl: e.ctrlKey, shift: e.shiftKey, alt: e.altKey };
     if (e.key === ' ') {
       this.spacePressed = false;
       if (!this.isPanning) this.canvas.style.cursor = this.hoveredNodeId ? 'pointer' : 'default';
@@ -2695,6 +3605,26 @@ export class GraphEngine {
 
   private updateModePill(): void {
     const t = (k: string, v?: Record<string, string | number>) => this.i18n.t(k, v);
+    if (this.knifeState) {
+      const n = this.knifeState.hits.length;
+      const isCut = this.knifeState.mode === 'cut';
+      const dotStyle = isCut ? 'background:var(--color-danger)' : '';
+      const text = isCut
+        ? n > 0
+          ? t('pill.knifeCut', { n })
+          : t('pill.knifeCutEmpty')
+        : n > 0
+          ? t('pill.knifeReroute', { n })
+          : t('pill.knifeRerouteEmpty');
+      this.modePillEl.innerHTML = `<span class="mode-dot" style="${dotStyle}"></span><span>${text}</span>`;
+      this.modePillEl.classList.add('visible');
+      return;
+    }
+    if (this.boxSelectModal) {
+      this.modePillEl.innerHTML = `<span class="mode-dot"></span><span>${t('pill.boxSelectModal')}</span>`;
+      this.modePillEl.classList.add('visible');
+      return;
+    }
     if (this.grabState) {
       const axis = this.grabState.axisLock;
       const dotCls = axis === 'x' ? 'axis-x' : axis === 'y' ? 'axis-y' : '';
@@ -2846,6 +3776,10 @@ export class GraphEngine {
     if (this.grabState) {
       let mdx = this.pointerWorld.x - this.grabState.startMouseWorld.x;
       let mdy = this.pointerWorld.y - this.grabState.startMouseWorld.y;
+      if (this.modifiers.shift) {
+        mdx *= 0.25;
+        mdy *= 0.25;
+      }
       if (this.grabState.axisLock === 'x') mdy = 0;
       if (this.grabState.axisLock === 'y') mdx = 0;
 
@@ -2855,8 +3789,12 @@ export class GraphEngine {
         const n = this.nodes.get(id);
         const orig = this.grabState.origins.get(id);
         if (!n || !orig) continue;
-        const tx = orig.x + mdx;
-        const ty = orig.y + mdy;
+        let tx = orig.x + mdx;
+        let ty = orig.y + mdy;
+        if (this.modifiers.ctrl) {
+          tx = Math.round(tx / 32) * 32;
+          ty = Math.round(ty / 32) * 32;
+        }
         n.gx = (n.gx + (tx - n.x) * stiffness * scale) * damping;
         n.gy = (n.gy + (ty - n.y) * stiffness * scale) * damping;
         n.x += n.gx * scale;
@@ -3232,6 +4170,51 @@ export class GraphEngine {
       }
     }
 
+    if (this.knifeState) {
+      const { mode, points, hits } = this.knifeState;
+      const knifeColor = mode === 'cut' ? this.themeColors.danger : this.themeColors.accent;
+      ctx.save();
+      for (const h of hits) {
+        const m = 6.5 / Math.sqrt(this.camera.zoom);
+        if (mode === 'cut') {
+          ctx.strokeStyle = this.themeColors.danger;
+          ctx.lineWidth = 2.4 / Math.sqrt(this.camera.zoom);
+          ctx.beginPath();
+          ctx.moveTo(h.x - m, h.y - m);
+          ctx.lineTo(h.x + m, h.y + m);
+          ctx.moveTo(h.x + m, h.y - m);
+          ctx.lineTo(h.x - m, h.y + m);
+          ctx.stroke();
+        } else {
+          ctx.fillStyle = this.themeColors.bg;
+          ctx.strokeStyle = this.themeColors.accent;
+          ctx.lineWidth = 2.0 / Math.sqrt(this.camera.zoom);
+          ctx.beginPath();
+          ctx.moveTo(h.x, h.y - m);
+          ctx.lineTo(h.x + m, h.y);
+          ctx.lineTo(h.x, h.y + m);
+          ctx.lineTo(h.x - m, h.y);
+          ctx.closePath();
+          ctx.fill();
+          ctx.stroke();
+        }
+      }
+      if (points.length >= 2) {
+        ctx.strokeStyle = knifeColor;
+        ctx.lineWidth = 2.0 / Math.sqrt(this.camera.zoom);
+        ctx.setLineDash([6 / this.camera.zoom, 4 / this.camera.zoom]);
+        ctx.shadowColor = knifeColor;
+        ctx.shadowBlur = 8;
+        ctx.beginPath();
+        ctx.moveTo(points[0].x, points[0].y);
+        for (let i = 1; i < points.length; i++) {
+          ctx.lineTo(points[i].x, points[i].y);
+        }
+        ctx.stroke();
+      }
+      ctx.restore();
+    }
+
     ctx.restore();
 
     if (this.boxSelect?.active) {
@@ -3272,12 +4255,19 @@ export class GraphEngine {
 
       const isFocus = focusId === parent.id || focusId === child.id;
       const isHovered = this.hoveredEdge?.parentId === parent.id && this.hoveredEdge?.childId === child.id;
+      const isKnifeHit = this.knifeState?.hits.some((h) => h.childId === child.id && h.parentId === parent.id) ?? false;
 
       const start = this.pointOnNodeBoundary(parent, child.x, child.y, 1);
       const end = this.pointOnNodeBoundary(child, parent.x, parent.y, 2);
 
       ctx.save();
-      if (isHovered || isFocus) {
+      if (isKnifeHit) {
+        const hitColor = this.knifeState?.mode === 'cut' ? this.themeColors.danger : this.themeColors.accent;
+        ctx.strokeStyle = hitColor;
+        ctx.lineWidth = 2.8 / Math.sqrt(this.camera.zoom);
+        ctx.shadowColor = hitColor;
+        ctx.shadowBlur = 10;
+      } else if (isHovered || isFocus) {
         ctx.strokeStyle = hexToRgba(
           isHovered ? this.themeColors.accent : parent.color || this.themeColors.accent,
           isHovered ? 0.95 : 0.72

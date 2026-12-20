@@ -53,8 +53,20 @@ export type KeyActionId =
   | 'rotate'
   | 'scale'
   | 'pin'
+  | 'duplicate'
+  | 'copyNodes'
+  | 'pasteNodes'
+  | 'dissolve'
+  | 'addMenu'
   | 'newNote'
   | 'newRelay'
+  | 'makeLink'
+  | 'selectLinked'
+  | 'invertSelect'
+  | 'boxSelectKey'
+  | 'resetPos'
+  | 'resetRotate'
+  | 'resetScale'
   | 'delete'
   | 'rename'
   | 'toggleGroup'
@@ -85,8 +97,20 @@ export const KEY_ACTIONS: KeyActionMeta[] = [
   { id: 'rotate', label: '旋转节点 / 子树', defaultBinding: 'R' },
   { id: 'scale', label: '缩放节点大小', defaultBinding: 'S' },
   { id: 'pin', label: '定住 / 解除定住', defaultBinding: 'J' },
+  { id: 'duplicate', label: '复制选中节点并拖动', defaultBinding: 'Shift+D' },
+  { id: 'copyNodes', label: '复制节点到剪贴板', defaultBinding: 'Ctrl+C' },
+  { id: 'pasteNodes', label: '粘贴节点', defaultBinding: 'Ctrl+V' },
+  { id: 'dissolve', label: '熔接删除（保留连线）', defaultBinding: 'Ctrl+X' },
+  { id: 'addMenu', label: '添加节点菜单', defaultBinding: 'Shift+A' },
   { id: 'newNote', label: '新建笔记节点', defaultBinding: 'N' },
   { id: 'newRelay', label: '新建中转节点', defaultBinding: 'Shift+R' },
+  { id: 'makeLink', label: '连接选中节点至活动节点', defaultBinding: 'F' },
+  { id: 'selectLinked', label: '选中连通节点', defaultBinding: 'L' },
+  { id: 'invertSelect', label: '反选节点', defaultBinding: 'Ctrl+I' },
+  { id: 'boxSelectKey', label: '框选模式', defaultBinding: 'B' },
+  { id: 'resetPos', label: '重置节点位置', defaultBinding: 'Alt+G' },
+  { id: 'resetRotate', label: '重置节点旋转', defaultBinding: 'Alt+R' },
+  { id: 'resetScale', label: '重置节点缩放', defaultBinding: 'Alt+S' },
   { id: 'toggleGroup', label: '进入 / 退出节点组', defaultBinding: 'Tab' },
   { id: 'exitGroup', label: '返回上一级组', defaultBinding: 'Alt+ArrowUp' },
   { id: 'rename', label: '重命名节点', defaultBinding: 'F2' },
