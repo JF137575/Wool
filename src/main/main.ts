@@ -1,4 +1,4 @@
-import { app, BrowserWindow, dialog, ipcMain, shell } from 'electron';
+import { app, BrowserWindow, dialog, ipcMain, session, shell } from 'electron';
 import path from 'path';
 import fs from 'fs';
 import { VaultManager } from './vaultManager';
@@ -166,7 +166,33 @@ function registerIPC(): void {
   });
 }
 
+// Pure offline app: disable all built-in Chromium background networking & telemetry
+app.commandLine.appendSwitch('disable-background-networking');
+app.commandLine.appendSwitch('disable-component-update');
+app.commandLine.appendSwitch('disable-domain-reliability');
+app.commandLine.appendSwitch('disable-sync');
+app.commandLine.appendSwitch('disable-breakpad');
+app.commandLine.appendSwitch('no-pings');
+app.commandLine.appendSwitch(
+  'disable-features',
+  'AutofillServerCommunication,OptimizationHints,MediaRouter,CertificateTransparencyComponentUpdater'
+);
+
 app.whenReady().then(() => {
+  const devUrl = process.env.VITE_DEV_SERVER_URL;
+  const devOrigin = devUrl ? new URL(devUrl).origin : null;
+  session.defaultSession.webRequest.onBeforeRequest((details, callback) => {
+    const url = details.url;
+    const isLocalAllowed =
+      url.startsWith('file:') ||
+      url.startsWith('data:') ||
+      url.startsWith('blob:') ||
+      url.startsWith('devtools:') ||
+      url.startsWith('chrome-extension:') ||
+      (devOrigin !== null && url.startsWith(devOrigin));
+    callback({ cancel: !isLocalAllowed });
+  });
+
   vaultManager = new VaultManager(resolvePortableDataDir());
   registerIPC();
   createWindow();

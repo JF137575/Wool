@@ -174,7 +174,7 @@ export const DEFAULT_PHYSICS: PhysicsConfig = {
   repelStrength: 5200,
   linkDistance: 120,
   linkStrength: 0.085,
-  centerStrength: 0.011,
+  centerStrength: 0,
   grabStiffness: 0.13,
   grabDamping: 0.68,
   velocityDamping: 0.85,

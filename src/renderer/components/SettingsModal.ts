@@ -168,7 +168,7 @@ export class SettingsModal {
       const sliders: Array<{ key: keyof PhysicsConfig; label: string; min: number; max: number; step: number; val: number; fmt: string }> = [
         { key: 'repelStrength', label: t('settings.repel'), min: 1500, max: 12000, step: 200, val: phys.repelStrength, fmt: String(Math.round(phys.repelStrength)) },
         { key: 'linkDistance', label: t('settings.linkDist'), min: 50, max: 260, step: 5, val: phys.linkDistance, fmt: String(Math.round(phys.linkDistance)) },
-        { key: 'centerStrength', label: t('settings.center'), min: 0.002, max: 0.04, step: 0.001, val: phys.centerStrength, fmt: phys.centerStrength.toFixed(3) },
+        { key: 'centerStrength', label: t('settings.center'), min: 0, max: 0.02, step: 0.001, val: phys.centerStrength, fmt: phys.centerStrength.toFixed(3) },
         { key: 'grabStiffness', label: t('settings.damping'), min: 0.05, max: 0.32, step: 0.01, val: phys.grabStiffness, fmt: phys.grabStiffness.toFixed(2) },
       ];
       return `
@@ -220,7 +220,7 @@ export class SettingsModal {
           ${icons.logo(48)}
           <div>
             <h3 style="margin:0;font-size:20px;color:var(--text-bright)">Wool</h3>
-            <span style="font-size:12px;color:var(--text-faint)">${t('settings.versionLabel')} v1.4.1</span>
+            <span style="font-size:12px;color:var(--text-faint)">${t('settings.versionLabel')} v1.4.2</span>
           </div>
         </div>
         <p class="settings-about-desc">${t('settings.aboutDesc')}</p>

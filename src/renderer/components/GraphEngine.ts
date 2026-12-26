@@ -771,6 +771,10 @@ export class GraphEngine {
   loadGraph(data: GraphData): void {
     this.fullGraph = deepClone(data);
     this.physics = { ...DEFAULT_PHYSICS, ...data.physics };
+    // Migrate legacy harsh center-pull default (0.011) so existing vaults stop crushing nodes into (0, 0)
+    if (Math.abs((data.physics?.centerStrength ?? 0) - 0.011) < 1e-6) {
+      this.physics.centerStrength = 0;
+    }
     this.groupPath = [];
     this.undoByPath.clear();
     this.redoByPath.clear();
@@ -3807,10 +3811,46 @@ export class GraphEngine {
       const linkK = this.physics.linkStrength;
       const velDamp = Math.pow(this.physics.velocityDamping, scale);
 
+      // Compute nodes connected (directly or transitively) to a pinned/world anchor.
+      // Anchored clusters stay centered on their own anchor rather than being pulled to (0, 0).
+      const anchoredIds = new Set<string>();
+      if (centerK > 0) {
+        const adj = new Map<string, string[]>();
+        const queue: string[] = [];
+        for (const n of arr) {
+          if (n.pinned || n.kind === 'world' || grabbedSet.has(n.id)) {
+            anchoredIds.add(n.id);
+            queue.push(n.id);
+          }
+          if (n.parentId && this.nodes.has(n.parentId)) {
+            let aList = adj.get(n.id);
+            if (!aList) { aList = []; adj.set(n.id, aList); }
+            aList.push(n.parentId);
+            let pList = adj.get(n.parentId);
+            if (!pList) { pList = []; adj.set(n.parentId, pList); }
+            pList.push(n.id);
+          }
+        }
+        while (queue.length > 0) {
+          const cur = queue.shift()!;
+          const neighbors = adj.get(cur);
+          if (!neighbors) continue;
+          for (const nb of neighbors) {
+            if (!anchoredIds.has(nb)) {
+              anchoredIds.add(nb);
+              queue.push(nb);
+            }
+          }
+        }
+      }
+
+      const maxRepelRange = Math.max(260, linkGap * 2.2);
+
       for (let i = 0; i < arr.length; i++) {
         const a = arr[i];
         const aFixed = a.pinned || grabbedSet.has(a.id) || rotatingSet.has(a.id) || !!a.returnTarget;
         const aBoost = a.kind === 'relay' ? 0.65 : a.shape === 'small' ? 1 : a.shape === 'large' ? 1.45 * a.sizeScale : 1.4 * a.sizeScale;
+        const aEffR = this.nodeEffectiveRadius(a);
         for (let j = i + 1; j < arr.length; j++) {
           const b = arr[j];
           const bFixed = b.pinned || grabbedSet.has(b.id) || rotatingSet.has(b.id) || !!b.returnTarget;
@@ -3825,8 +3865,13 @@ export class GraphEngine {
             d2 = dx * dx + dy * dy;
           }
           const d = Math.sqrt(d2);
+          const bEffR = this.nodeEffectiveRadius(b);
+          const range = maxRepelRange + aEffR + bEffR;
+          if (d >= range) continue;
+          // Smoothly taper repulsion to zero at comfort range so free nodes come to a calm rest
+          const falloff = 1 - d / range;
           const bBoost = b.kind === 'relay' ? 0.65 : b.shape === 'small' ? 1 : b.shape === 'large' ? 1.45 * b.sizeScale : 1.4 * b.sizeScale;
-          const strength = (repel * 0.5 * (aBoost + bBoost)) / (d2 + 950);
+          const strength = ((repel * 0.5 * (aBoost + bBoost)) / (d2 + 950)) * falloff * falloff;
           const f = Math.min(strength, 5.5) * scale;
           const fx = (dx / d) * f;
           const fy = (dy / d) * f;
@@ -3884,8 +3929,14 @@ export class GraphEngine {
           n.vy = 0;
           continue;
         }
-        n.vx -= n.x * centerK * scale;
-        n.vy -= n.y * centerK * scale;
+        if (centerK > 0 && !anchoredIds.has(n.id)) {
+          const cDist = Math.hypot(n.x, n.y);
+          if (cDist > 1) {
+            const cForce = Math.min(cDist * centerK, 0.35) * scale;
+            n.vx -= (n.x / cDist) * cForce;
+            n.vy -= (n.y / cDist) * cForce;
+          }
+        }
         n.vx *= velDamp;
         n.vy *= velDamp;
         const speed = Math.hypot(n.vx, n.vy);
